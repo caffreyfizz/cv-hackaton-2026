@@ -1,5 +1,3 @@
-"""Обучение спектральных классификаторов и предсказание из сохранённой модели."""
-
 import argparse
 from importlib.metadata import version
 from pathlib import Path
@@ -37,6 +35,16 @@ def augment(x, seed):
     return changed / np.where(total != 0, total, 1)
 
 
+def class_weights(y, classes):
+    """По одному весу на класс, в порядке classes."""
+    counts = np.bincount(np.searchsorted(classes, y), minlength=len(classes))
+    return len(y) / (len(classes) * counts)
+
+
+def sample_weights(y, classes):
+    return class_weights(y, classes)[np.searchsorted(classes, y)]
+
+
 def make_cnn(n_bands, n_classes):
     from torch import nn
 
@@ -68,7 +76,9 @@ def fit_cnn(x, y, classes):
     )
     model = make_cnn(x.shape[1], len(classes))
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.001)
-    loss_fn = torch.nn.CrossEntropyLoss()
+    loss_fn = torch.nn.CrossEntropyLoss(
+        weight=torch.tensor(class_weights(y, classes), dtype=torch.float32)
+    )
     model.train()
     for _ in range(25):
         for batch, target in loader:
@@ -99,14 +109,14 @@ def fit_component(name, x, y, classes):
             SelectKBest(f_classif, k=k),
             StandardScaler(),
             LogisticRegression(C=1.0, max_iter=1500),
-        ).fit(x, y)]
+        ).fit(x, y, logisticregression__sample_weight=sample_weights(y, classes))]
 
     if name.startswith("cat_"):
         depth = int(name.split("_")[1])
         return [CatBoostClassifier(
             iterations=250, depth=depth, learning_rate=0.08,
             random_seed=42, thread_count=4, verbose=False, allow_writing_files=False,
-        ).fit(x, y)]
+        ).fit(x, y, sample_weight=sample_weights(y, classes))]
 
     if name == "cnn":
         return fit_cnn(x, y, classes)
@@ -122,7 +132,7 @@ def fit_component(name, x, y, classes):
         net = MLPClassifier(
             hidden_layer_sizes=layers, alpha=0.01, batch_size=128,
             max_iter=120, random_state=seed,
-        ).fit(xx, yy)
+        ).fit(xx, yy, sample_weight=sample_weights(yy, classes))
         models.append(make_pipeline(scaler, net))
     return models
 
@@ -137,51 +147,47 @@ def component_probabilities(name, fitted, x, classes):
     return result / len(fitted)
 
 
-def blend(probabilities, weights):
-    return sum(weight * probabilities[name] for name, weight in weights.items())
+def average_probabilities(probabilities, members):
+    return np.mean([probabilities[name] for name in members], axis=0)
 
 
 def variants_for(task, cnn):
     if task == "objects":
         variants = {
-            "LR-100": {"lr_100": 1.0},
-            "CatBoost depth 5": {"cat_5": 1.0},
-            "CatBoost depth 6": {"cat_6": 1.0},
-            "LR + CatBoost": {"lr_100": 0.5, "cat_5": 0.5},
-            "LR + CatBoost depth 6": {"lr_100": 0.5, "cat_6": 0.5},
+            "LR-100": ("lr_100",),
+            "CatBoost depth 5": ("cat_5",),
+            "CatBoost depth 6": ("cat_6",),
+            "LR + CatBoost": ("lr_100", "cat_5"),
+            "LR + CatBoost depth 6": ("lr_100", "cat_6"),
         }
         if cnn:
             variants.update({
-                "CNN": {"cnn": 1.0},
-                "LR + CatBoost + CNN": {"lr_100": 0.25, "cat_5": 0.50, "cnn": 0.25},
-                "LR + CatBoost depth 6 + CNN": {"lr_100": 0.25, "cat_6": 0.50, "cnn": 0.25},
+                "CNN": ("cnn",),
+                "LR + CatBoost + CNN": ("lr_100", "cat_5", "cnn"),
+                "LR + CatBoost depth 6 + CNN": ("lr_100", "cat_6", "cnn"),
             })
         return variants
 
-    variants = {
-        "LR-10": {"lr_10": 1.0},
-        "LR-20": {"lr_20": 1.0},
-        "LR-30": {"lr_30": 1.0},
-        "LR mean": {"lr_10": 1 / 3, "lr_20": 1 / 3, "lr_30": 1 / 3},
-        "MLP": {"mlp": 1.0},
-        "MLP augmented": {"mlp_aug": 1.0},
-        "CatBoost": {"cat_5": 1.0},
+    return {
+        "LR-10": ("lr_10",),
+        "LR-20": ("lr_20",),
+        "LR-30": ("lr_30",),
+        "LR mean": ("lr_10", "lr_20", "lr_30"),
+        "MLP": ("mlp",),
+        "MLP augmented": ("mlp_aug",),
+        "CatBoost": ("cat_5",),
+        "LR-10 + MLP": ("lr_10", "mlp"),
+        "LR-10 + MLP augmented": ("lr_10", "mlp_aug"),
+        "LR-10 + CatBoost": ("lr_10", "cat_5"),
+        "MLP + CatBoost": ("mlp", "cat_5"),
+        "MLP augmented + CatBoost": ("mlp_aug", "cat_5"),
+        "LR-10 + MLP + CatBoost": ("lr_10", "mlp", "cat_5"),
+        "LR-10 + MLP augmented + CatBoost": ("lr_10", "mlp_aug", "cat_5"),
     }
-    for lr_names in [("lr_10",), ("lr_10", "lr_20", "lr_30")]:
-        for net in ("mlp", "mlp_aug"):
-            for weight in (0.25, 0.50, 0.75):
-                lr = {name: (1 - weight) / len(lr_names) for name in lr_names}
-                label = f"{'+'.join(lr_names)} + {net} ({weight:.0%})"
-                variants[label] = {**lr, net: weight}
-                variants[f"{label} + CatBoost"] = {
-                    **{name: value * 0.5 for name, value in variants[label].items()},
-                    "cat_5": 0.5,
-                }
-    return variants
 
 
 def evaluate(x, y, days, classes, variants):
-    names = sorted({name for weights in variants.values() for name in weights})
+    names = sorted({name for members in variants.values() for name in members})
     oof = {name: np.empty((len(x), len(classes))) for name in names}
 
     for day in sorted(np.unique(days)):
@@ -194,8 +200,8 @@ def evaluate(x, y, days, classes, variants):
             oof[name][check] = component_probabilities(name, fitted, x[check], classes)
 
     scores = []
-    for label, weights in variants.items():
-        pred = classes[blend(oof, weights).argmax(axis=1)]
+    for label, members in variants.items():
+        pred = classes[average_probabilities(oof, members).argmax(axis=1)]
         scores.append({
             "variant": label,
             "macro_f1": f1_score(y, pred, labels=classes, average="macro"),
@@ -204,7 +210,7 @@ def evaluate(x, y, days, classes, variants):
 
     table = pd.DataFrame(scores).sort_values("macro_f1", ascending=False, kind="stable")
     winner = table.iloc[0]["variant"]
-    pred = classes[blend(oof, variants[winner]).argmax(axis=1)]
+    pred = classes[average_probabilities(oof, variants[winner]).argmax(axis=1)]
     per_day = []
     for day in sorted(np.unique(days)):
         check = days == day
@@ -229,7 +235,7 @@ def predict_csv(bundle, input_path, output_dir):
         name: component_probabilities(name, fitted, x, classes)
         for name, fitted in bundle["components"].items()
     }
-    probabilities = blend(scores, bundle["weights"])
+    probabilities = average_probabilities(scores, bundle["members"])
     labels = classes[probabilities.argmax(axis=1)]
     submission = pd.DataFrame({"id": frame["id"], "label": labels})
     submission.to_csv(output_dir / f"submission_{task}.csv", index=False)
@@ -254,6 +260,8 @@ def main(task):
     with threadpool_limits(limits=1):
         if args.predict is not None:
             bundle = joblib.load(model_path)
+            if "members" not in bundle:
+                parser.error("Это модель из предыдущей версии. Сначала переобучите её без --predict.")
             prediction_dir = args.out_dir / "prediction"
             prediction_dir.mkdir(parents=True, exist_ok=True)
             predict_csv(bundle, args.predict, prediction_dir)
@@ -275,13 +283,13 @@ def main(task):
             except ImportError as error:
                 parser.error(f"Для --cnn установите torch: {error}")
 
-        table, day_scores, weights = evaluate(x, y, days, classes, variants_for(task, cnn))
+        table, day_scores, members = evaluate(x, y, days, classes, variants_for(task, cnn))
         print(table.to_string(index=False, float_format=lambda x: f"{x:.4f}"))
-        print(f"Выбранные веса: {weights}", flush=True)
+        print(f"Выбранные модели: {', '.join(members)}", flush=True)
         bundle = {
-            "task": task, "bands": bands, "classes": classes, "weights": weights,
+            "task": task, "bands": bands, "classes": classes, "members": members,
             "components": {
-                name: fit_component(name, x, y, classes) for name in weights
+                name: fit_component(name, x, y, classes) for name in members
             },
         }
 
@@ -293,7 +301,7 @@ def main(task):
             joblib.load(model_path), args.data_dir / f"input_{task}.csv", args.out_dir
         )
         packages = ["numpy", "pandas", "scikit-learn", "catboost", "joblib", "threadpoolctl"]
-        if "cnn" in weights:
+        if "cnn" in members:
             packages.append("torch")
         versions = "\n".join(f"{package}=={version(package)}" for package in packages)
         (args.out_dir / "versions.txt").write_text(versions + "\n", encoding="utf-8")
