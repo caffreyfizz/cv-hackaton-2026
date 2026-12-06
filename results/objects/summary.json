@@ -1,0 +1,15 @@
+{
+  "task": "objects",
+  "winner": "LR + CatBoost",
+  "members": [
+    "lr_100",
+    "cat_5"
+  ],
+  "rows": 7282,
+  "days": 7,
+  "macro_f1": 0.5742328856908918,
+  "accuracy": 0.6014831090359791,
+  "model_bytes": 506160,
+  "cv_seconds": 367.03589716600254,
+  "final_fit_seconds": 8.265520459011896
+}

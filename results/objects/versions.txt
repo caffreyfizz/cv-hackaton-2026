@@ -1,0 +1,8 @@
+numpy==2.5.3
+pandas==3.1.2
+scikit-learn==1.9.1
+catboost==1.2.10
+joblib==1.6.0
+threadpoolctl==3.8.0
+torch==2.15.0
+matplotlib==3.11.2

@@ -1,0 +1,14 @@
+{
+  "task": "materials",
+  "winner": "LR-10 log spectrum",
+  "members": [
+    "lr_log_10"
+  ],
+  "rows": 3559,
+  "days": 4,
+  "macro_f1": 0.40261331044225424,
+  "accuracy": 0.39055914582747964,
+  "model_bytes": 4396,
+  "cv_seconds": 27.419007749995217,
+  "final_fit_seconds": 0.052011041989317164
+}
